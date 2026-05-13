@@ -547,6 +547,19 @@ WILAYAH_DKI = {
     },
 }
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_MIGRATIONS_DIR = os.path.join(BASE_DIR, "db", "migrations")
+REGION_PROVINCE_CODE = "31"
+REGION_PROVINCE_NAME = "DKI Jakarta"
+
+def normalize_region_code(*parts) -> str:
+    """Build stable region codes from official names for migration seeding."""
+    normalized_parts = []
+    for part in parts:
+        value = re.sub(r"[^A-Z0-9]+", "_", str(part).upper()).strip("_")
+        normalized_parts.append(value or "UNKNOWN")
+    return ".".join(normalized_parts)
+
 
 # ============================================================
 # ENKRIPSI DATA (UU PDP Compliant)
@@ -843,6 +856,92 @@ def get_count(query, params=None):
         return 0
     return int(list(r.values())[0])
 
+def apply_schema_migrations(cur):
+    """Apply additive SQL migrations that define the long-term data foundation."""
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            id SERIAL PRIMARY KEY,
+            filename VARCHAR(255) UNIQUE NOT NULL,
+            checksum CHAR(64) NOT NULL,
+            applied_at TIMESTAMP NOT NULL DEFAULT NOW()
+        )
+    """)
+
+    if not os.path.isdir(DB_MIGRATIONS_DIR):
+        return
+
+    for filename in sorted(os.listdir(DB_MIGRATIONS_DIR)):
+        if not filename.endswith(".sql"):
+            continue
+
+        cur.execute("SELECT checksum FROM schema_migrations WHERE filename=%s", (filename,))
+        if cur.fetchone():
+            continue
+
+        path = os.path.join(DB_MIGRATIONS_DIR, filename)
+        with open(path, "r", encoding="utf-8") as migration_file:
+            sql = migration_file.read()
+
+        if not sql.strip():
+            continue
+
+        checksum = hashlib.sha256(sql.encode("utf-8")).hexdigest()
+        cur.execute(sql)
+        cur.execute("""
+            INSERT INTO schema_migrations (filename, checksum)
+            VALUES (%s, %s)
+        """, (filename, checksum))
+
+def seed_region_hierarchy(cur):
+    """Seed normalized DKI hierarchy from the existing in-app reference data."""
+    cur.execute("""
+        INSERT INTO region_provinces (code, name)
+        VALUES (%s, %s)
+        ON CONFLICT (code) DO UPDATE
+            SET name=EXCLUDED.name, updated_at=NOW()
+        RETURNING id
+    """, (REGION_PROVINCE_CODE, REGION_PROVINCE_NAME))
+    province_id = cur.fetchone()["id"]
+
+    for city_name, districts in WILAYAH_DKI.items():
+        city_code = normalize_region_code(REGION_PROVINCE_CODE, city_name)
+        city_type = "administrative_regency" if "Kepulauan" in city_name else "city"
+        cur.execute("""
+            INSERT INTO region_cities (province_id, code, name, city_type)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (code) DO UPDATE
+                SET province_id=EXCLUDED.province_id,
+                    name=EXCLUDED.name,
+                    city_type=EXCLUDED.city_type,
+                    updated_at=NOW()
+            RETURNING id
+        """, (province_id, city_code, city_name, city_type))
+        city_id = cur.fetchone()["id"]
+
+        for district_name, villages in districts.items():
+            district_code = normalize_region_code(city_code, district_name)
+            cur.execute("""
+                INSERT INTO region_districts (city_id, code, name)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (code) DO UPDATE
+                    SET city_id=EXCLUDED.city_id,
+                        name=EXCLUDED.name,
+                        updated_at=NOW()
+                RETURNING id
+            """, (city_id, district_code, district_name))
+            district_id = cur.fetchone()["id"]
+
+            for village_name in villages:
+                village_code = normalize_region_code(district_code, village_name)
+                cur.execute("""
+                    INSERT INTO region_villages (district_id, code, name)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (code) DO UPDATE
+                        SET district_id=EXCLUDED.district_id,
+                            name=EXCLUDED.name,
+                            updated_at=NOW()
+                """, (district_id, village_code, village_name))
+
 def init_db():
     """Inisialisasi semua tabel PostgreSQL"""
     conn = get_db()
@@ -964,6 +1063,9 @@ def init_db():
             VALUES (%s, %s, %s, %s, 1)
             ON CONFLICT (username) DO NOTHING
         """, ("admin", admin_pw, "Administrator Provinsi DKI Jakarta", "Admin"))
+
+        apply_schema_migrations(cur)
+        seed_region_hierarchy(cur)
 
         conn.commit()
     except Exception as e:
